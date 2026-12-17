@@ -69,7 +69,7 @@ Content-Type: application/json
 ```
 **响应 401**：`{"error":"unauthorized","code":"INVALID_TOKEN"}`
 
-> 发完立即返回 `message_id`（毫秒级），App 转而监听 `/stream` 收回复。若 `/stream` 未连接，回复会进入该 token 的 SSE 队列，重连后补推。
+> 发完立即返回 `message_id`（毫秒级），App 转而监听 `/stream` 收回复。断开期间的文本请通过 `/history` 补拉。
 
 ---
 
@@ -96,7 +96,7 @@ file: <binary>
 ```
 **响应 400**：`{"error":"no_file"}`
 
-> `file_id` 仅进程生命周期有效，重启后失效。约定上传后立即 `/message` 引用。`path` 不返回（避免泄露服务器路径）。
+> `file_id` 仅进程生命周期有效，重启后失效。仅上传账户可引用，建议立即发送。上传请求触发清理，每小时至多一次，删除超过 24 小时的上传缓存及分块。`path` 不返回（避免泄露服务器路径）。
 
 ---
 
@@ -113,11 +113,11 @@ Accept: text/event-stream
 **响应**：`Content-Type: text/event-stream`，持续推送 SSE 事件（见 [§6](#6-sse-事件类型)）。
 
 **Query 参数**：
-- `since`（可选）：从指定消息 ID **之后**补推漏掉的消息（断连补消息）。**此 ID 是 `platform_message_history` 表的整数行 id**（即 `/history` 返回的 `message_id`，或上次 catchup 回放事件携带的 id）。注意：live 实时 `message` 事件携带的 `message_id` 形如 `botapi_xxx`，**不能**作为 `since`——服务端会以 `int(since)` 解析，传 `botapi_*` 会报错。App 应通过 `/history?since=0` 取得整数游标后再带入 `since`。
+- `since`（可选）保留兼容，SSE 只推实时消息，离线文本请用 `/history?since=<整数行 id>` 补拉。
 
 **保活**：30 秒无消息推送 `event: ping`，App 忽略即可。
 
-**断连补推**：连接建立后，若带 `since`，先补推 `id > since` 的文本消息（媒体不补推——服务端不持久化媒体），再进入实时推送。
+**断连补拉**：使用历史行 id，不能使用实时事件的 `botapi_*` 标识。媒体不持久化。
 
 **事件格式**（SSE 标准）：
 ```
@@ -134,7 +134,7 @@ data: <JSON>
 拉取历史消息（断连补消息的 REST 版本，或翻页）。
 
 ```
-GET /history?since=msg_042&before=msg_100&limit=50
+GET /history?since=42&before=100&limit=50
 Authorization: Bearer <token>
 ```
 
@@ -254,7 +254,7 @@ data: {}
 
 **流式时序**：`thinking(streaming)*` → `message(streaming:true)*` → `message(final:true)`。
 
-**断连补消息**：App 离线期间错过的事件，重连 `?since=<最大 id>` 补推（仅文本，媒体不补）。
+**断连补消息**：App 离线期间错过的事件，重连后用 `/history?since=<最大 id>` 补拉（仅文本，媒体不补）。
 
 ---
 
@@ -266,6 +266,11 @@ data: {}
 | 401 | `INVALID_TOKEN` | 其余端点：鉴权中间件返回 `{"error":"unauthorized","code":"INVALID_TOKEN"}` |
 | 400 | `no_file` | `/upload` 未带文件 |
 | 400 | `invalid_upload_id` | `/upload/chunk`、`/upload/complete`：`upload_id` 须匹配 `[A-Za-z0-9_-]{1,128}` |
+| 400 | `invalid_request` | 请求体、字段类型、附件归属或消息内容无效 |
+| 400 | `invalid_offset` | 分块偏移无效 |
+| 400 | `invalid_cursor` | 历史游标应为 1 至 19 位十进制数字 |
+| 413 | — | JSON 超过 2 MiB、单次上传请求超过 200 MiB、文件超过可选 `max_upload_mb` 或写入后可用磁盘不足 64 MiB |
+| 503 | `session_delete_failed` | 删除上游对话失败，保留会话供重试 |
 | 400 | `invalid_limit` | `/history`：`limit` 不是整数 |
 | - | `SESSION_KICKED` | SSE error 事件：管理员强制断开该会话 |
 
@@ -293,8 +298,8 @@ FID=$(curl -s -X POST $BASE/upload -H "Authorization: Bearer $TOKEN" \
 curl -s -X POST $BASE/message -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d "{\"file_ids\":[\"$FID\"]}"
 
-# 5. 断连补消息：先用 /history 取整数游标，断开 /stream 后重连 ?since=<整数 id>
-curl -N "$BASE/stream?since=2" -H "Authorization: Bearer $TOKEN"
+# 5. 断连补消息：先恢复 SSE，再用历史游标补拉离线文本
+curl -s "$BASE/history?since=2" -H "Authorization: Bearer $TOKEN"
 
 # 6. 拉历史
 curl -s "$BASE/history?since=0&limit=50" -H "Authorization: Bearer $TOKEN"
@@ -304,5 +309,5 @@ curl -s "$BASE/history?since=0&limit=50" -H "Authorization: Bearer $TOKEN"
 1. 启动 → `POST /auth`。
 2. 开 `GET /stream`（持久），按 §7 聚合事件渲染。
 3. 发消息 → `POST /message`，回复从 /stream 收。
-4. 切后台断开 /stream；回前台先 `GET /history?since=0` 取最新整数 id，再 `?since=<该 id>` 重连补漏（注意 `since` 是整数行 id，非 `botapi_*`）。
+4. 切后台断开 /stream；回前台重连 /stream 并用 `GET /history?since=<本地最大行 id>` 补漏（注意 `since` 是整数行 id，非 `botapi_*`）。
 5. 首次/重装 → `GET /history?since=0` 拉文本历史（媒体不在历史中）。

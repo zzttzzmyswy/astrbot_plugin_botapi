@@ -40,7 +40,7 @@ bad()  { printf "  \033[31m✗\033[0m %s\n" "$1"; FAIL=$((FAIL+1)); }
 info() { printf "  \033[2m·\033[0m %s\n" "$1"; }
 
 echo "=== BotAPI 自检 ==="
-info "base=$API  token=${TOKEN:0:4}***"
+info "base=$API"
 
 # ── 1. 服务存活 + 鉴权 ──
 echo "[1/4] 服务存活 + 鉴权"
@@ -50,14 +50,14 @@ if [[ "$code" == "401" ]]; then ok "错 token 返回 401（服务在跑 + 鉴权
 else bad "错 token 期望 401，实际 $code（服务没起？端口/enable 不对？）"; fi
 
 resp=$(curl -s --max-time 8 -X POST "$API/auth" -H "Content-Type: application/json" -d "{\"token\":\"$TOKEN\"}")
-if echo "$resp" | grep -q "session_id"; then ok "对 token 返回 session_id：$(echo "$resp" | head -c 120)";
-else bad "对 token 未返回 session_id，响应: $(echo "$resp" | head -c 200)"; fi
+if echo "$resp" | grep -q "session_id"; then ok "对 token 返回 session_id";
+else bad "对 token 未返回 session_id"; fi
 
 # ── 2. 历史 ──
 echo "[2/4] /history"
 resp=$(curl -s --max-time 8 "$API/history?since=0" -H "Authorization: Bearer $TOKEN")
-if echo "$resp" | grep -q "messages"; then ok "history 返回: $(echo "$resp" | head -c 120)";
-else bad "history 异常: $(echo "$resp" | head -c 200)"; fi
+if echo "$resp" | grep -q "messages"; then ok "history 返回 messages";
+else bad "history 异常"; fi
 
 # ── 3. SSE ping ──
 echo "[3/4] /stream SSE 保活 ping（最多等 ${PING_WAIT}s）"
@@ -87,7 +87,6 @@ else
     info "事件类型: $(grep -o 'event: [a-z_]*' "$tmp" | sort -u | tr '\n' ' ')"
   else
     bad "SSE 未收到 final（LLM provider 没配/没启用流式？查 AstrBot 日志 pipeline 报错）"
-    info "SSE 原始输出: $(head -c 300 "$tmp")"
   fi
   rm -f "$tmp"
 fi

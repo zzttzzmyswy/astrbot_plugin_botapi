@@ -25,12 +25,5 @@ class MessageSerializer:
         try:
             return await comp.register_to_file_service()
         except Exception:
-            try:
-                if hasattr(comp, "get_file"):                      # 仅 File
-                    return await comp.get_file(allow_return_url=True)
-                if hasattr(comp, "convert_to_file_path"):          # Image/Record（返回本地路径非 URL）
-                    p = await comp.convert_to_file_path()
-                    return p or None
-            except Exception:
-                pass
+            # Never substitute a filesystem path for a download URL.
             return None

@@ -1,3 +1,4 @@
+from importlib.util import find_spec
 import sys
 from pathlib import Path
 
@@ -5,7 +6,7 @@ import pytest
 
 # 让 `import astrbot` 可用（AstrBot 源码）
 _ASTRBOT = Path("/home/zzt/workspace/AstrBot")
-if _ASTRBOT.is_dir() and str(_ASTRBOT) not in sys.path:
+if find_spec("astrbot") is None and _ASTRBOT.is_dir():
     sys.path.insert(0, str(_ASTRBOT))
 
 # 让 `import astrbot_plugin_botapi` 可用（插件父目录）

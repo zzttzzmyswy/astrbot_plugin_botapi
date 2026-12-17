@@ -137,7 +137,7 @@ async def test_event_broadcast_carries_session_id(monkeypatch):
     from astrbot.api.platform import MessageType
     msg = SimpleNamespace(sender=SimpleNamespace(user_id="tok"),
                           type=MessageType.FRIEND_MESSAGE)
-    meta = SimpleNamespace(id="botapi")
+    meta = SimpleNamespace(id="botapi", name="botapi")
     # BotApiMessageEvent 收到的 session_id 是裸 scoped key（"tok:abc"），
     # AstrMessageEvent 会再拼 {pid}:FriendMessage: 前缀成完整 umo。
     ev = BotApiMessageEvent("hi", msg, meta, "tok:abc", a)
@@ -163,7 +163,7 @@ async def test_event_broadcast_default_session_scopes_to_token(monkeypatch):
     from astrbot.api.platform import MessageType
     msg = SimpleNamespace(sender=SimpleNamespace(user_id="tok"),
                           type=MessageType.FRIEND_MESSAGE)
-    meta = SimpleNamespace(id="botapi")
+    meta = SimpleNamespace(id="botapi", name="botapi")
     ev = BotApiMessageEvent("hi", msg, meta, "tok", a)
     assert ev.sid == "default"
     await ev._broadcast(SSEEvent("message", {"x": 2}))

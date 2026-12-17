@@ -9,10 +9,25 @@
     "type": "int",
     "default": 9000
   },
+  "max_upload_mb": {
+    "description": "单文件大小上限（MiB，含分块总量，0 沿用旧版不限制总量）",
+    "type": "int",
+    "default": 0
+  },
   "tokens": {
     "description": "账户注册表（token 列表，auth 严格校验，空=拒连）",
     "type": "list",
     "default": []
+  },
+  "disabled_tokens": {
+    "description": "已停用的账户",
+    "type": "list",
+    "default": []
+  },
+  "accounts_migrated": {
+    "description": "已完成旧版平台账户迁移",
+    "type": "bool",
+    "default": false
   },
   "bindings": {
     "description": "账户→机器人绑定（[{token, platform_id}]，一对一）",

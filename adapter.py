@@ -8,13 +8,26 @@ from pathlib import Path
 from astrbot.api.platform import (register_platform_adapter, Platform,
     PlatformMetadata, AstrBotMessage, MessageMember, MessageType)
 from astrbot.api.event import MessageChain
-from astrbot.core import astrbot_config
+from astrbot.core import astrbot_config, logger
+from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from astrbot.core.utils.metrics import Metric
 
 from .models import BotApiConfig, SSEEvent
 from .serializer import MessageSerializer
 from .runtime import runtime
 from . import sessions as _sessions
+
+
+def active_platform_ids(manager):
+    ids = set()
+    for inst in manager.platform_insts:
+        try:
+            pid = inst.meta().id if hasattr(inst, "meta") else inst.config.get("id")
+        except Exception:
+            continue
+        if pid and pid != "botapi":
+            ids.add(pid)
+    return ids
 
 
 @register_platform_adapter(
@@ -43,14 +56,12 @@ class BotApiAdapter(Platform):
         self._token_to_origin: dict = {}
         self._sse_clients: dict = defaultdict(list)
         self._active_platforms: set = set()
-        self._disabled_tokens: set = set()
         self._last_active: dict = {}
         self._uploaded_files: dict = {}
-        self._upload_dir = Path(astrbot_config.get("data_path", "./data")) / "botapi_uploads"
+        self._upload_dir = Path(astrbot_config.get("data_path") or get_astrbot_data_path()) / "botapi_uploads"
         self._upload_dir.mkdir(parents=True, exist_ok=True)
         self._media_enabled = bool(astrbot_config.get("callback_api_base"))
         self._serializer = MessageSerializer(_media_enabled=self._media_enabled)
-        runtime().adapter = self
         from quart import Quart
         self.app = Quart(__name__)
         from .routes import _setup_routes
@@ -62,65 +73,34 @@ class BotApiAdapter(Platform):
         self._port = get_port() or 9000
         self._migrate_accounts()
         self.cfg.tokens = get_tokens()
-        self._server_started = False
+        self._disabled_tokens = set(self._conf.get("disabled_tokens") or [])
+        runtime().adapter = self
 
     def _migrate_accounts(self):
-        """把平台条目残留的账户数据收敛进插件配置（全局）。
-
-        1. 插件 tokens 为空且 botapi 平台条目 tokens 非空 → 迁到插件（剥离条目 tokens）。
-        2. 清理 botapi 平台条目的 botapi_bindings/nicknames/host/port/sessions，
-           并重新启用所有 type==botapi 条目（enable=True，v3.0.4 起 botapi 重新注册为
-           平台适配器，entries 是绑定目标；v3.0.3 曾禁用它们防 adapter not found）。
-        幂等：插件 tokens 非空即视为已迁移，跳过 1（2 仍执行，无键即 no-op）；
-        已迁移的 botapi 条目 tokens 保留不动（只经 1 剥离一次）。
-        绑定关系存插件配置 bindings 表（后台重建策略），迁移不做 bindings→平台展开。
-        """
-        from .plugin_conf import get_tokens, set_tokens, save
-        try:
-            platforms = astrbot_config.get("platform")
-            if not isinstance(platforms, list):
-                return
-            botapi_id = "botapi"
-            changed = False
-            plugin_tokens = get_tokens()
-            if not plugin_tokens:
-                # 1. botapi 平台条目 tokens → 插件 tokens
-                for p in platforms:
-                    if p.get("id") == botapi_id:
-                        pt = p.get("tokens") or []
-                        if pt:
-                            set_tokens(list(pt))
-                            p.pop("tokens", None)
-                            changed = True
-                        break
-            # 2. 清理 botapi 平台条目旧键并重新启用（tokens 仅经 1 剥离，幂等场景保留）。
-            #    v3.0.4 起 botapi 重新注册为平台适配器，botapi 条目恢复作为绑定目标；
-            #    原 enable=False 条目（v3.0.3 迁移残留）须恢复 True，
-            #    否则 PlatformManager 启动时该条目被跳过（绑定目标不可达）。
-            #    遍历所有 type==botapi 条目（不只 id 首个），处理其他 id 的 botapi 残留。
-            for p in platforms:
-                if p.get("type") == botapi_id:
-                    for key in ("botapi_bindings", "nicknames", "host", "port", "sessions"):
-                        if key in p:
-                            p.pop(key, None)
-                            changed = True
-                    # 反转 v3.0.3：重新启用 botapi 条目（作为绑定目标）。
-                    # 重新注册后 enable 不再触发 adapter not found。
-                    if p.get("enable") is not True:
-                        p["enable"] = True
-                        changed = True
-            if changed:
-                save()
-                # 平台条目清理必须持久化到 astrbot_config（核心 config.json），否则磁盘残留旧键，
-                # 用户删光账户后重启 _migrate_accounts 会从残留 tokens 复活账户。
-                try:
-                    _save = getattr(astrbot_config, "save_config", None)
-                    if _save:
-                        _save()
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        """只执行一次 v3.0.3 旧配置迁移，避免重启时复活已禁用平台或已删账户。"""
+        from .plugin_conf import load_plugin_conf, get_tokens, save
+        platforms = astrbot_config.get("platform")
+        if not isinstance(platforms, list) or load_plugin_conf().get("accounts_migrated"):
+            return
+        entries = [p for p in platforms if p.get("type") == "botapi"]
+        if not entries:
+            return
+        tokens = get_tokens()
+        migrated = None
+        if not tokens:
+            migrated = next((p for p in entries if p.get("id") == "botapi" and p.get("tokens")), None)
+            if migrated:
+                tokens = list(migrated["tokens"])
+        # Persist credentials before removing them from the old config.
+        save(tokens=tokens, accounts_migrated=True)
+        if migrated:
+            migrated.pop("tokens")
+        for entry in entries:
+            for key in ("botapi_bindings", "nicknames", "host", "port", "sessions"):
+                entry.pop(key, None)
+            entry["enable"] = True
+        if getattr(astrbot_config, "save_config", None):
+            astrbot_config.save_config()
 
     def meta(self) -> PlatformMetadata:
         return PlatformMetadata(
@@ -140,9 +120,15 @@ class BotApiAdapter(Platform):
         return self.app.run_task(host=self._host, port=self._port,
                                  shutdown_trigger=self._shutdown.wait)
 
+    async def terminate(self) -> None:
+        await self.shutdown()
+
     async def shutdown(self) -> None:
         self._shutdown.set()
-        runtime().adapter = None
+        if getattr(self, "_is_entry", False):
+            return
+        if runtime().adapter is self:
+            runtime().adapter = None
         for token, queues in list(self._sse_clients.items()):
             for q in queues:
                 self._put(q, None)
@@ -153,10 +139,14 @@ class BotApiAdapter(Platform):
             # AstrBot context.send_message 按 platform.meta().id 在 platform_insts 找
             # 回复目标，绑定账户 UMO 前缀 = 条目 id → 命中的是壳实例。转发到插件实例
             # （跑服务器、持有 SSE 客户端），否则主动消息被基类 no-op 静默丢弃。
-            rt_adapter = getattr(runtime(), "adapter", None)
+            # PlatformManager may retain the shell across a plugin module reload.
+            from .runtime import runtime as current_runtime
+            rt_adapter = current_runtime().adapter
             if rt_adapter is not None and rt_adapter is not self:
                 await rt_adapter.send_by_session(session, message_chain)
-                return
+            else:
+                logger.warning("[BotAPI] server unavailable for proactive delivery")
+            return
         # 原 Platform.send_by_session 的指标埋点（去 Platform 继承后自实现）：
         # create_task 调度 Metric.upload（不阻塞本次发送）。
         asyncio.create_task(
@@ -166,19 +156,16 @@ class BotApiAdapter(Platform):
         # 默认会话="{token}"，分会话="{token}:{sid}"（完整 umo 由 __str__ 拼前缀）。
         sess_id = session.session_id
         # 绑定平台 UMO：第三段带 botapi_ 前缀 → 反向解析回 botapi token
-        if sess_id.startswith("botapi_"):
-            rest = sess_id[len("botapi_"):]
-            parts = rest.split(":")
-            token = parts[0]
-            sid = parts[1] if len(parts) > 1 else "default"
-        else:
-            parts = sess_id.split(":")
-            token = parts[0] if len(parts) > 0 else sess_id
-            sid = parts[1] if len(parts) > 1 else "default"
+        if sess_id.startswith("botapi_") and getattr(session, "platform_name", None) != self.platform_id:
+            sess_id = sess_id[len("botapi_"):]
+        tokens = getattr(getattr(self, "cfg", None), "tokens", [])
+        token, sep, sid = sess_id.rpartition(":")
+        if not sep or sess_id in tokens:
+            token, sid = sess_id, "default"
         mid = f"botapi_proactive_{uuid.uuid4().hex[:12]}"
         payload = await self._serializer.serialize_chain(message_chain, None)
         scoped = _sessions.scoped_key_for(self, token, sid)
-        evt = SSEEvent("message", {**payload, "streaming": False, "final": True,
+        evt = SSEEvent("message", {**payload, "message_id": mid, "streaming": False, "final": True,
                                    "session_id": "" if sid == "default" else sid})
         await self._broadcast_to(scoped, evt)
         await self._push_media(message_chain, token, mid, sid)
@@ -192,6 +179,10 @@ class BotApiAdapter(Platform):
 
     # ── 非阻塞 SSE 投递（spec §4.2）──
     def _put(self, q: asyncio.Queue, evt):
+        if evt is None or evt.event_type == "error":
+            # Revoke immediately, even if a slow device has queued private data.
+            while not q.empty():
+                q.get_nowait()
         try:
             q.put_nowait(evt)
         except asyncio.QueueFull:
@@ -212,15 +203,16 @@ class BotApiAdapter(Platform):
         queues = list(self._sse_clients.get(scoped, []))
         for comp in (chain.chain or []):
             ct = comp.type.value.lower() if hasattr(comp.type, "value") else str(comp.type).lower()
-            if ct not in ("image", "record", "file"):
+            if ct not in ("image", "record", "file", "video"):
                 continue
-            mtype = {"image": "image", "record": "audio", "file": "file"}[ct]
+            mtype = {"image": "image", "record": "audio", "file": "file", "video": "file"}[ct]
             for q in queues:   # 每队列铸独立 token
                 url = await self._serializer._media_url(comp)
                 if not url:
                     continue
+                name = getattr(comp, "name", None) or ("video.mp4" if ct == "video" else "file")
                 data = {"message_id": message_id, "type": mtype,
-                        "content": ({"name": getattr(comp, "name", "file"), "url": url}
+                        "content": ({"name": name, "url": url}
                                     if mtype == "file" else url),
                         "streaming": False, "final": False, "timestamp": int(time.time()),
                         "session_id": "" if sid == "default" else sid}
@@ -244,6 +236,9 @@ class BotApiAdapter(Platform):
                 break
         if not pid:
             return None
+        pm = getattr(runtime().context, "platform_manager", None)
+        if pm is not None:
+            return pid if pid in active_platform_ids(pm) else None
         active = getattr(self, "_active_platforms", None)
         if active is not None and active:
             return pid if pid in active else None
@@ -257,16 +252,14 @@ class BotApiAdapter(Platform):
 
     def unbind_token(self, token: str) -> None:
         """从插件配置 bindings 移除该 token 条目；有变更才落盘。"""
-        from .plugin_conf import get_bindings, set_bindings, save
+        from .plugin_conf import get_bindings, save
         binds = [b for b in get_bindings() if b.get("token") != token]
         if len(binds) != len(get_bindings()):
-            set_bindings(binds)
-            save()
+            save(bindings=binds)
 
     def bind_token(self, token: str, platform_id: str) -> None:
         """绑定 token → 目标平台（含 botapi 条目）：先移除旧条目（一对一），再追加。"""
-        from .plugin_conf import get_bindings, set_bindings, save
+        from .plugin_conf import get_bindings, save
         binds = [b for b in get_bindings() if b.get("token") != token]
         binds.append({"token": token, "platform_id": platform_id})
-        set_bindings(binds)
-        save()
+        save(bindings=binds)

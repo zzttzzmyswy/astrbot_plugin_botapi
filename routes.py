@@ -1,12 +1,15 @@
 # routes.py
 import asyncio
+import hmac
 import re
+import shutil
 import time
 import uuid
 
 from astrbot.api.platform import AstrBotMessage, MessageMember, MessageType
 from astrbot.api.message_components import Image, Record, File, Plain
-from quart import jsonify, request
+from quart import Request, jsonify, request
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge, Unauthorized
 from werkzeug.utils import secure_filename
 
 from .event import BotApiMessageEvent
@@ -69,30 +72,127 @@ _UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 def _valid_upload_id(upload_id: str) -> bool:
-    return bool(_UPLOAD_ID_RE.fullmatch(upload_id or ""))
+    return isinstance(upload_id, str) and bool(_UPLOAD_ID_RE.fullmatch(upload_id))
+
+
+def valid_string(value, limit):
+    if not isinstance(value, str) or len(value) > limit or "\0" in value:
+        return False
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+class BotApiRequest(Request):
+    # Quart creates the body buffer before the request hooks run.
+    def __init__(self, method, scheme, path, *args, **kwargs):
+        if path not in ("/api/v1/botapi/upload", "/api/v1/botapi/upload/chunk"):
+            kwargs["max_content_length"] = 2 * 1024 * 1024
+        super().__init__(method, scheme, path, *args, **kwargs)
+
+
+async def json_body():
+    try:
+        data = await request.get_json(silent=True)
+    except (UnicodeError, RecursionError) as exc:
+        raise BadRequest() from exc
+    if not isinstance(data, dict):
+        raise BadRequest()
+    return data
+
+
+def _filename(name):
+    if not valid_string(name, 4096):
+        raise BadRequest()
+    safe = secure_filename(name) or "untitled"
+    return safe if len(safe) <= 220 else safe[:200] + safe[-20:]
+
+
+def _mime(value):
+    if not valid_string(value, 256) or not value.isprintable():
+        raise BadRequest()
+    return value or "application/octet-stream"
 
 
 def _setup_routes(adapter):
     app = adapter.app
+    app.request_class = BotApiRequest
     # 允许大文件上传:Quart/Werkzeug 默认/框架可能设了较小的 MAX_CONTENT_LENGTH,
     # 实测 50MB 文件在 nginx 放过后应用层仍 413(RequestEntityTooLarge)。显式调到
     # 200MB 覆盖大多数场景;nginx 侧也需相应 client_max_body_size。request.files
     # 解析 multipart 时走临时文件,不会把整文件读入内存。
     app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024
 
+    # All mutations of a part (including rename) run without an await. Only the
+    # owner may resume or complete it. Unclaimed files after restart require a
+    # fresh offset=0 write, never expose bytes from a previous owner.
+    owners = {}
+    completed = {}
+    next_cleanup = 0
+
+    def check_capacity(total, growth):
+        # The 200 MiB HTTP limit has never been a limit on a multipart upload's
+        # combined size. Preserve that contract unless the admin sets a quota.
+        limit = getattr(adapter, "_conf", {}).get("max_upload_mb", 0)
+        if (limit and total > limit * 1024 * 1024
+                or growth + 64 * 1024 * 1024 > shutil.disk_usage(adapter._upload_dir).free):
+            raise RequestEntityTooLarge()
+
+    def cleanup_uploads():
+        nonlocal next_cleanup
+        now = time.time()
+        if now < next_cleanup:
+            return
+        next_cleanup = now + 3600
+        # Both .part files and finalized uploads are transient, not history.
+        for path in adapter._upload_dir.iterdir():
+            if not re.fullmatch(r"(?:\.[A-Za-z0-9_-]{1,128}\.part|f_[0-9a-f]{10}_.*)", path.name):
+                continue
+            try:
+                if path.stat().st_mtime < now - 86400:
+                    path.unlink()
+                    owners.pop(path, None)
+                    adapter._uploaded_files.pop(path.name[:12], None)
+            except OSError:
+                continue
+        for key, (expires, _) in list(completed.items()):
+            if expires < now:
+                del completed[key]
+
+    @app.errorhandler(BadRequest)
+    async def invalid_body(_):
+        return jsonify({"error": "invalid_request"}), 400
+
+    @app.errorhandler(Unauthorized)
+    async def invalid_token(_):
+        return jsonify({"error": "unauthorized", "code": "INVALID_TOKEN"}), 401
+
+    def require_token():
+        token = _extract_token(adapter)
+        if not _is_valid_token(adapter, token) or token in adapter._disabled_tokens:
+            raise Unauthorized()
+        return token
+
+    async def authenticated_json():
+        data = await json_body()
+        require_token()  # credentials may have been revoked during body transfer
+        return data
+
     @app.before_request
     async def _check_auth():
         if request.endpoint == "auth":
             return
-        token = _extract_token(adapter)
-        if not _is_valid_token(adapter, token) or token in adapter._disabled_tokens:
-            return jsonify({"error": "unauthorized", "code": "INVALID_TOKEN"}), 401
+        token = require_token()
         adapter._last_active[token] = time.time()
+        if request.endpoint in ("upload_file", "upload_chunk", "upload_complete"):
+            cleanup_uploads()
 
     @app.post("/api/v1/botapi/auth")
     async def auth():
-        data = await request.get_json()
-        token = (data or {}).get("token", "")
+        data = await json_body()
+        token = data.get("token", "")
         if not _is_valid_token(adapter, token) or token in adapter._disabled_tokens:
             return jsonify({"error": "invalid_token"}), 401
         origin = _get_or_create_origin(adapter, token)
@@ -101,10 +201,17 @@ def _setup_routes(adapter):
     @app.post("/api/v1/botapi/message")
     async def send_message():
         token = _extract_token(adapter)
-        data = await request.get_json()
-        text = (data or {}).get("text", "")
-        file_ids = (data or {}).get("file_ids", [])
-        session_id = (data or {}).get("session_id", "")
+        data = await authenticated_json()
+        text = data.get("text", "")
+        file_ids = data.get("file_ids", [])
+        session_id = data.get("session_id", "")
+        if (not valid_string(text, 1_000_000) or not valid_string(session_id, 128)
+                or not isinstance(file_ids, list) or len(file_ids) > 256
+                or any(not valid_string(fid, 128) or
+                       adapter._uploaded_files.get(fid, {}).get("owner") != token
+                       for fid in file_ids)
+                or not (text.strip() or file_ids)):
+            raise BadRequest()
         try:
             message_id = await submit_inbound(adapter, token, text, file_ids, session_id)
         except LookupError:
@@ -114,17 +221,27 @@ def _setup_routes(adapter):
     @app.post("/api/v1/botapi/upload")
     async def upload_file():
         files = await request.files
+        require_token()
         file = files.get("file")
         if not file:
             return jsonify({"error": "no_file"}), 400
-        filename = secure_filename(file.filename or "untitled")
+        filename = _filename(file.filename or "untitled")
+        mime = _mime(file.content_type or "")
+        length = file.stream.seek(0, 2)
+        check_capacity(length, length)
+        file.stream.seek(0)
         file_id = f"f_{uuid.uuid4().hex[:10]}"
         save_path = adapter._upload_dir / f"{file_id}_{filename}"
-        await file.save(save_path)
+        try:
+            await file.save(save_path)
+            require_token()
+        except (Exception, asyncio.CancelledError):
+            save_path.unlink(missing_ok=True)
+            raise
         info = {"file_id": file_id, "name": filename,
-                "mime_type": file.content_type or "application/octet-stream",
+                "mime_type": mime,
                 "size": save_path.stat().st_size}
-        adapter._uploaded_files[file_id] = {**info, "path": str(save_path)}
+        adapter._uploaded_files[file_id] = {**info, "path": str(save_path), "owner": _extract_token(adapter)}
         return jsonify(info)
 
     # 分块上传:大文件切成多块逐个 POST(每块 ≪ 服务端请求超时),最后合并。
@@ -138,6 +255,7 @@ def _setup_routes(adapter):
         if not _valid_upload_id(upload_id):
             return jsonify({"error": "invalid_upload_id"}), 400
         files = await request.files
+        require_token()
         chunk = files.get("file")
         if chunk is None:
             return jsonify({"error": "no_file"}), 400
@@ -145,47 +263,53 @@ def _setup_routes(adapter):
         try:
             offset = int((form.get("offset") or "0").strip())
         except (TypeError, ValueError):
-            offset = 0
-        with (open(part_path, "r+b") if part_path.exists()
-                else open(part_path, "w+b")) as f:
-            first = chunk.stream.read(65536)
-            if not first:
-                # 空块 = 进度探针(客户端离线重试前询问真实 offset):不做任何写。
-                return jsonify({"upload_id": upload_id, "offset": f.seek(0, 2)})
-            if offset < 0 or offset > f.seek(0, 2):
-                # 写入位置不能超过当前进度:防止稀疏洞/乱序写坏 .part。
-                return jsonify({"error": "invalid_offset"}), 400
-            # 按客户端 offset 写入(seek + truncate):对落在同一 offset 的重复块做
-            # 覆盖重写而非盲目追加,使超时重试幂等——重发的块不会重复拼入写坏文件。
-            # 旧客户端(offset 顺序递增)行为不变,seek 覆盖等价于顺序拼接。
+            return jsonify({"error": "invalid_offset"}), 400
+        token = _extract_token(adapter)
+        if owners.get(part_path, token) != token:
+            return jsonify({"error": "invalid_upload_id"}), 400
+        size = part_path.stat().st_size if part_path in owners and part_path.exists() else 0
+        length = chunk.stream.seek(0, 2)
+        if not length:  # v1.9+ progress probe, including offset=-1
+            return jsonify({"upload_id": upload_id, "offset": size})
+        if offset < 0 or offset > size:
+            return jsonify({"error": "invalid_offset"}), 400
+        check_capacity(offset + length, max(0, offset + length - size))
+        chunk.stream.seek(0)
+        with part_path.open("r+b" if size else "wb") as f:
             f.seek(offset)
-            f.truncate()  # 去掉该 offset 之后可能残留的旧字节(中断的半块)
-            while True:
-                f.write(first)
-                buf = chunk.stream.read(65536)
-                if not buf:
-                    break
+            f.truncate()
+            while buf := chunk.stream.read(65536):
                 f.write(buf)
             new_size = f.tell()
+        owners[part_path] = token
+        completed.pop((token, upload_id), None)
         return jsonify({"upload_id": upload_id, "offset": new_size})
 
     @app.post("/api/v1/botapi/upload/complete")
     async def upload_complete():
-        data = await request.get_json() or {}
-        upload_id = (data.get("upload_id") or "").strip()
+        data = await authenticated_json()
+        upload_id = data.get("upload_id")
+        if isinstance(upload_id, str):
+            upload_id = upload_id.strip()
         if not _valid_upload_id(upload_id):
             return jsonify({"error": "invalid_upload_id"}), 400
-        filename = secure_filename(data.get("filename") or "untitled")
-        mime_type = data.get("mime_type") or "application/octet-stream"
+        token = _extract_token(adapter)
+        filename = _filename(data.get("filename", "untitled"))
+        mime_type = _mime(data.get("mime_type", ""))
         part_path = adapter._upload_dir / f".{upload_id}.part"
-        if not part_path.exists():
+        previous = completed.get((token, upload_id))
+        if previous and previous[0] > time.time():
+            return jsonify(previous[1])
+        if owners.get(part_path) != token or not part_path.exists():
             return jsonify({"error": "no_part"}), 400
         file_id = f"f_{uuid.uuid4().hex[:10]}"
         save_path = adapter._upload_dir / f"{file_id}_{filename}"
         part_path.rename(save_path)
+        del owners[part_path]
         info = {"file_id": file_id, "name": filename,
                 "mime_type": mime_type, "size": save_path.stat().st_size}
-        adapter._uploaded_files[file_id] = {**info, "path": str(save_path)}
+        adapter._uploaded_files[file_id] = {**info, "path": str(save_path), "owner": _extract_token(adapter)}
+        completed[token, upload_id] = (time.time() + 600, info)
         return jsonify(info)
 
     @app.get("/api/v1/botapi/stream")
@@ -197,6 +321,8 @@ def _setup_routes(adapter):
         except LookupError:
             return jsonify({"error": "session_not_found"}), 404
         scoped = _sessions.scoped_key_for(adapter, token, sid)
+        if request.method == "HEAD":
+            return "", 200, {"Content-Type": "text/event-stream"}
         q: asyncio.Queue = asyncio.Queue(maxsize=256)
         adapter._sse_clients[scoped].append(q)
         since = request.args.get("since")
@@ -220,6 +346,9 @@ def _setup_routes(adapter):
         scoped = _sessions.scoped_key_for(adapter, token, sid)
         since = request.args.get("since")
         before = request.args.get("before")
+        for cursor in (since, before):
+            if cursor is not None and not re.fullmatch(r"[0-9]{1,19}", cursor):
+                return jsonify({"error": "invalid_cursor"}), 400
         try:
             limit = int(request.args.get("limit", 50))
         except (TypeError, ValueError):
@@ -237,10 +366,10 @@ def _setup_routes(adapter):
     @app.post("/api/v1/botapi/sessions")
     async def create_session():
         token = _extract_token(adapter)
-        data = await request.get_json() or {}
+        data = await authenticated_json()
         raw_name = data.get("name")
         name = (raw_name.strip() if isinstance(raw_name, str) else "").strip()
-        if not name:
+        if not name or not valid_string(name, 1024):
             return jsonify({"error": "name_required"}), 400
         cur = _sessions.sessions_list(adapter, token)
         if len(cur) >= _sessions.MAX_SESSIONS:
@@ -254,10 +383,10 @@ def _setup_routes(adapter):
     @app.post("/api/v1/botapi/sessions/<sid>/rename")
     async def rename_session(sid):
         token = _extract_token(adapter)
-        data = await request.get_json() or {}
+        data = await authenticated_json()
         raw_name = data.get("name")
         name = (raw_name.strip() if isinstance(raw_name, str) else "").strip()
-        if not name:
+        if not name or not valid_string(name, 1024):
             return jsonify({"error": "name_required"}), 400
         cur = _sessions.sessions_list(adapter, token)
         for x in cur:
@@ -274,7 +403,10 @@ def _setup_routes(adapter):
             return jsonify({"error": "default_not_deletable"}), 400
         if not any(x["id"] == sid for x in _sessions.sessions_list(adapter, token)):
             return jsonify({"error": "not_found"}), 404
-        await _sessions.delete_session(adapter, token, sid)
+        try:
+            await _sessions.delete_session(adapter, token, sid)
+        except _sessions.SessionDeleteError:
+            return jsonify({"error": "session_delete_failed"}), 503
         return jsonify({"message": "会话已删除"})
 
 
@@ -294,19 +426,26 @@ async def _stream_gen(adapter, scoped, q, since):
             if item is None:
                 break
             yield item.to_sse()
-    except asyncio.CancelledError:
-        pass
+            if item.event_type == "error" and (item.data or {}).get("code") == "SESSION_KICKED":
+                break
     finally:
         if q in adapter._sse_clients.get(scoped, []):
             adapter._sse_clients[scoped].remove(q)
+            if not adapter._sse_clients[scoped]:
+                del adapter._sse_clients[scoped]
 
 
 def _extract_token(adapter):
-    return request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    return token.strip() if scheme.lower() == "bearer" else ""
 
 
 def _is_valid_token(adapter, token):
-    return token in (adapter.cfg.tokens or [])
+    if not token or not valid_string(token, 4096):
+        return False
+    encoded = token.encode()
+    return any(hmac.compare_digest(encoded, t.encode()) for t in adapter.cfg.tokens or []
+               if valid_string(t, 4096))
 
 
 def _get_or_create_origin(adapter, token):
