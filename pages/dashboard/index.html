@@ -66,6 +66,18 @@
       </div>
     </div>
 
+    <div id="modal-created" class="modal hidden" role="dialog" aria-labelledby="created-title">
+      <div class="modal-content">
+        <h3 id="created-title">账户已创建</h3>
+        <label>请复制并保存 Token，关闭后仅显示掩码。
+          <input id="created-token" readonly />
+        </label>
+        <div class="modal-actions">
+          <button id="btn-created-close" class="btn btn-primary">已保存</button>
+        </div>
+      </div>
+    </div>
+
     <!-- 会话命名（替代 prompt，sandbox 无 allow-modals） -->
     <div id="modal-session-name" class="modal hidden">
       <div class="modal-content">

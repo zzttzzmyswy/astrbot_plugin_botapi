@@ -10,7 +10,7 @@ def sessions_list(adapter, token: str) -> list:
     """某 token 的会话列表（含默认在最前）。只读派生，不改存储。"""
     from .plugin_conf import get_sessions_map
     raw = get_sessions_map().get(token, [])
-    lst = list(raw)
+    lst = [dict(item) for item in raw]
     if not lst or lst[0].get("id") != DEFAULT_SESSION_ID:
         lst = [{
             "id": DEFAULT_SESSION_ID,
@@ -22,11 +22,10 @@ def sessions_list(adapter, token: str) -> list:
 
 def save_sessions(adapter, token: str, sessions: list) -> None:
     """写插件配置 sessions（token→list）+ 落盘。"""
-    from .plugin_conf import get_sessions_map, set_sessions_map, save
+    from .plugin_conf import get_sessions_map, save
     all_s = get_sessions_map()
     all_s[token] = list(sessions)
-    set_sessions_map(all_s)
-    save()
+    save(sessions=[{"token": t, "list": items} for t, items in all_s.items()])
 
 
 def umo_for(adapter, token: str, sid: str) -> str:
@@ -60,6 +59,8 @@ def bound_conversation_umo(adapter, token: str, sid: str) -> tuple[str, str]:
 
 def resolve_sid(adapter, token: str, sid_str) -> str:
     """解析请求里的 session_id：缺省/空/default → 'default'；校验属于该 token。"""
+    if sid_str is not None and not isinstance(sid_str, str):
+        raise LookupError("invalid session")
     sid = (sid_str or "").strip() or DEFAULT_SESSION_ID
     known = {x["id"] for x in sessions_list(adapter, token)}
     if sid not in known:
@@ -77,6 +78,10 @@ def sse_queues_for(adapter, token: str) -> list:
     return out
 
 
+class SessionDeleteError(Exception):
+    """Upstream conversation removal failed. Keep the session for retry."""
+
+
 async def delete_session(adapter, token: str, sid: str) -> None:
     """删除会话：删 conversation（含会话 umo）+ 断 SSE + 从存储移除。"""
     if sid == DEFAULT_SESSION_ID:
@@ -89,11 +94,12 @@ async def delete_session(adapter, token: str, sid: str) -> None:
     if cm is not None:
         try:
             await cm.delete_conversations_by_user_id(scoped_umo)
-        except Exception:
-            pass
+        except Exception as exc:
+            raise SessionDeleteError from exc
     scoped = scoped_key_for(adapter, token, sid)
     for q in list(getattr(adapter, "_sse_clients", {}).get(scoped, [])):
         adapter._put(q, None)
     remaining = [x for x in sessions_list(adapter, token)
-                 if x["id"] != sid and x["id"] != DEFAULT_SESSION_ID]
+                 if x["id"] != sid and (x["id"] != DEFAULT_SESSION_ID
+                                       or x["name"] != DEFAULT_SESSION_NAME)]
     save_sessions(adapter, token, remaining)

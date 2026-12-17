@@ -76,14 +76,25 @@ def row_to_sse(row):
 
 async def get_history(platform_id, token, since=None, before=None, limit=50):
     rt = runtime()
-    rows = await rt.message_history_manager.get(
-        platform_id=platform_id, user_id=token, page=1, page_size=200)  # 升序
-    msgs = [row_to_sse(r) for r in rows]
-    if since:
-        msgs = [m for m in msgs if int(m["message_id"]) > int(since)]   # int 比较
-    if before:
-        msgs = [m for m in msgs if int(m["message_id"]) < int(before)]
-    return msgs[-limit:], len(msgs) > limit
+    # PlatformMessageHistoryManager returns each newest-first DB page
+    # reversed. Keep the newest limit matches and one lookahead across pages.
+    lower = int(since or 0)
+    upper = int(before) if before else None
+    found = {}
+    page = 1
+    while True:
+        rows = await rt.message_history_manager.get(
+            platform_id=platform_id, user_id=token, page=page, page_size=200)
+        for row in reversed(rows):
+            rid = int(row.id)
+            if rid > lower and (upper is None or rid < upper):
+                found[rid] = row
+                if len(found) > limit:
+                    break
+        if len(found) > limit or len(rows) < 200 or int(rows[0].id) <= lower:
+            break
+        page += 1
+    return [row_to_sse(found[i]) for i in sorted(found)[-limit:]], len(found) > limit
 
 
 async def catchup_events(platform_id, token, since):
@@ -114,10 +125,6 @@ async def _insert(content, user_id, sender_id, sender_name):
             rt.message_history_manager, rt.adapter,
         )
         return
-    logger.info(
-        "[BotAPI] _insert platform_id=%s user_id=%s kind=%s",
-        rt.adapter.platform_id, user_id, (content or {}).get("kind"),
-    )
     await rt.message_history_manager.insert(
         platform_id=rt.adapter.platform_id, user_id=user_id, content=content,
         sender_id=sender_id, sender_name=sender_name)

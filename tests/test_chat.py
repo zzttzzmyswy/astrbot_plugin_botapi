@@ -44,7 +44,7 @@ def _fake_adapter():
             self._token_to_origin = {}
 
         def meta(self):
-            return SimpleNamespace(id="botapi")
+            return SimpleNamespace(id="botapi", name="botapi")
 
         def commit_event(self, ev):
             self.committed.append(ev)

@@ -17,12 +17,11 @@ class BotApiMessageEvent(AstrMessageEvent):
         self.token = message_obj.sender.user_id
         # session_id 为 scoped key（裸第三段）：默认会话="{token}"，分会话="{token}:{sid}"。
         # AstrMessageEvent 会再拼 {pid}:FriendMessage: 前缀成 unified_msg_origin。
-        parts = (session_id or "").split(":")
-        self.sid = parts[1] if len(parts) > 1 else "default"
+        prefix = f"{self.token}:"
+        self.sid = session_id[len(prefix):] if session_id.startswith(prefix) else "default"
         # 持久化用 scoped key：默认会话 = 裸 token，分会话 = "{token}:{sid}"，
         # 与入站消息 persist_inbound_text 的 key 一致，保证 /history 能查到本会话回复。
         self.scoped_key = _sessions.scoped_key_for(self.adapter, self.token, self.sid)
-        self._text_buf: list = []
 
     async def _broadcast(self, evt: SSEEvent):
         scoped = _sessions.scoped_key_for(self.adapter, self.token, self.sid)
@@ -55,6 +54,7 @@ class BotApiMessageEvent(AstrMessageEvent):
     async def send_streaming(self, generator, use_fallback=False) -> None:
         await super().send_streaming(generator, use_fallback)
         mid = self.message_obj.message_id
+        text_buf: list = []
         full_text: list = []
         thinking: list = []
         async for chain in generator:
@@ -62,12 +62,12 @@ class BotApiMessageEvent(AstrMessageEvent):
                 continue
             ctype = getattr(chain, "type", None) or ""
             if ctype == "break":
-                if self._text_buf:
-                    seg = "".join(self._text_buf)
+                if text_buf:
+                    seg = "".join(text_buf)
                     await self._broadcast(SSEEvent("message", {
                         "message_id": mid, "type": "text", "content": seg,
                         "streaming": True, "segment_end": True, "timestamp": int(time.time())}))
-                    full_text.extend(self._text_buf); self._text_buf.clear()
+                    full_text.extend(text_buf); text_buf.clear()
                 continue
             if ctype == "reasoning":
                 t = chain.get_plain_text() if hasattr(chain, "get_plain_text") else ""
@@ -81,13 +81,13 @@ class BotApiMessageEvent(AstrMessageEvent):
             # plain 增量
             t = chain.get_plain_text() if hasattr(chain, "get_plain_text") else ""
             if t:
-                self._text_buf.append(t)
+                text_buf.append(t)
                 await self._broadcast(SSEEvent("message", {
                     "message_id": mid, "type": "text", "content": t,
                     "streaming": True, "timestamp": int(time.time())}))
             await self.adapter._push_media(chain, self.token, mid, self.sid)
-        if self._text_buf:
-            full_text.extend(self._text_buf); self._text_buf.clear()
+        if text_buf:
+            full_text.extend(text_buf); text_buf.clear()
         final_text = "".join(full_text)
         await self._broadcast(SSEEvent("message", {
             "message_id": mid, "type": "text", "content": final_text,

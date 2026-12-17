@@ -72,7 +72,6 @@ async function refresh() {
   btn.disabled = true; btn.textContent = "刷新中…";
   try {
     const stats = await bridge.apiGet("stats");
-    log("stats ok", stats);
     accounts = stats.per_account || [];
     document.getElementById("total-accounts").textContent = stats.total_accounts ?? "-";
     document.getElementById("online-count").textContent = stats.total_online ?? "-";
@@ -128,14 +127,27 @@ function setupToolbar() {
   document.getElementById("btn-cancel").addEventListener("click", () =>
     document.getElementById("modal-add").classList.add("hidden"));
   document.getElementById("btn-refresh").addEventListener("click", refresh);
-  document.getElementById("btn-create").addEventListener("click", async () => {
+  const created = document.getElementById("created-token");
+  document.getElementById("btn-created-close").addEventListener("click", () => {
+    created.value = "";
+    document.getElementById("modal-created").classList.add("hidden");
+  });
+  const create = document.getElementById("btn-create");
+  create.addEventListener("click", async () => {
+    create.disabled = true;
     const token = document.getElementById("input-token").value.trim();
     try {
-      await bridge.apiPost("accounts", { token: token || undefined });
+      const account = await bridge.apiPost("accounts", { token: token || undefined });
       document.getElementById("modal-add").classList.add("hidden");
       document.getElementById("input-token").value = "";
+      if (!token) {
+        created.value = account.token;
+        document.getElementById("modal-created").classList.remove("hidden");
+        created.select();
+      }
       await refresh();
     } catch (err) { toast("创建失败: " + (err?.message || err)); }
+    finally { create.disabled = false; }
   });
   // 导出模态
   document.getElementById("btn-export-cancel").addEventListener("click", () =>
@@ -241,13 +253,13 @@ function esc(s) {
 // 历史读 conversation_manager（LLM 真实对话上下文）；每次拉取全量重绘消息列表
 // （renderMessages），以服务端返回为准重建 DOM，避免增量去重漂移。
 
-const chat = { hash: "", sid: "", timer: null, active: false, rendered: new Set() };
+let chat = { active: false };
 
 // ── 会话列表（账户 → 会话下钻）──
 // 每账户可建多个会话；进入某会话后 chat.sid 置为对应 sid，
-// loadHistory/pollOnce/sendChat 的请求体都会带 session_id。
+// pollOnce/sendChat 的请求体都会带 session_id。
 
-const sessions = { hash: "", defaultId: "default" };
+const sessions = { hash: "", defaultId: "default", revision: 0 };
 
 function openSessions(tokenHash) {
   log("openSessions", tokenHash);
@@ -266,10 +278,12 @@ function closeSessions() {
 }
 
 async function renderSessions() {
+  const revision = ++sessions.revision;
   const tbody = document.getElementById("session-list");
   tbody.innerHTML = '<tr class="empty-row"><td colspan="4">加载中...</td></tr>';
   try {
     const res = await bridge.apiGet(`sessions/${sessions.hash}`);
+    if (revision !== sessions.revision) return;
     sessions.defaultId = res.default_id || "default";
     const list = res.sessions || [];
     if (!list.length) {
@@ -291,6 +305,7 @@ async function renderSessions() {
         </tr>`;
     }).join('');
   } catch (err) {
+    if (revision !== sessions.revision) return;
     tbody.innerHTML = `<tr class="empty-row"><td colspan="4">加载失败: ${esc(err?.message || err)}</td></tr>`;
     log("renderSessions ERR", err);
   }
@@ -298,23 +313,20 @@ async function renderSessions() {
 
 function openChatSession(tokenHash, sid) {
   log("openChatSession", tokenHash, sid);
-  chat.hash = tokenHash;
-  chat.sid = sid || "";
-  chat.active = true;
-  chat.rendered = new Set();
-  pollFailCount = 0;
+  stopPoll();
+  chat = { hash: tokenHash, sid: sid || "", active: true, revision: 0, failures: 0 };
+  document.getElementById("chat-input").value = "";
   document.getElementById("sessions-view").classList.add("hidden");
   document.getElementById("chat-view").classList.remove("hidden");
   document.getElementById("chat-title").textContent = `对话：${tokenHash} / ${chat.sid}`;
   document.getElementById("chat-messages").innerHTML = "";
-  loadHistory();
+  pollOnce();
   startPoll();
 }
 
 function closeChat() {
   chat.active = false;
   stopPoll();
-  pollFailCount = 0;
   document.getElementById("chat-view").classList.add("hidden");
   document.getElementById("sessions-view").classList.remove("hidden");
   renderSessions();
@@ -363,28 +375,22 @@ function wireSessions() {
   });
 }
 
-async function loadHistory() {
-  try {
-    const res = await bridge.apiPost(`sessions/${chat.hash}/history`, { limit: 200, session_id: chat.sid });
-    const msgs = res.messages || [];
-    renderMessages(msgs);
-    log("loadHistory ok", `msgs=${msgs.length}`);
-  } catch (err) { log("loadHistory ERR", err); toast("加载历史失败: " + (err?.message || err)); }
-}
-
-let pollFailCount = 0;
-
 async function pollOnce() {
   if (!chat.active) return;
+  const current = chat;
+  const revision = ++current.revision;
+  const stale = () => current !== chat || !current.active || revision !== current.revision;
   try {
     const res = await bridge.apiPost(`sessions/${chat.hash}/history`, { limit: 200, session_id: chat.sid });
-    pollFailCount = 0;
+    if (stale()) return;
+    chat.failures = 0;
     renderMessages(res.messages || []);
   } catch (err) {
+    if (stale()) return;
     // 连续失败达到阈值：停止轮询并提示，避免会话被删/网络中断时无限空转。
-    pollFailCount++;
-    log("poll ERR", err, `fail=${pollFailCount}`);
-    if (pollFailCount >= 3) {
+    chat.failures++;
+    log("poll ERR", err, `fail=${chat.failures}`);
+    if (chat.failures >= 3) {
       stopPoll();
       chat.active = false;
       toast("历史拉取连续失败，已停止刷新。请检查会话是否仍存在。");
@@ -399,7 +405,6 @@ async function pollOnce() {
 function renderMessages(msgs) {
   const box = document.getElementById("chat-messages");
   box.innerHTML = "";
-  chat.rendered = new Set();
   let added = 0;
   for (const m of msgs) {
     if (appendBubble(m)) added++;
@@ -410,10 +415,11 @@ function renderMessages(msgs) {
 
 function startPoll() {
   stopPoll();
+  const current = chat;
   const tick = async () => {
-    if (!chat.active) return;
+    if (chat !== current || !current.active) return;
     if (!document.hidden) await pollOnce();
-    chat.timer = setTimeout(tick, 1200);
+    if (chat === current && current.active) chat.timer = setTimeout(tick, 1200);
   };
   chat.timer = setTimeout(tick, 1200);
 }
@@ -428,22 +434,19 @@ async function sendChat() {
   if (!text) return;
   ta.value = "";
   ta.style.height = "auto";
-  log("sendChat", JSON.stringify({ hash: chat.hash, text }));
+  const current = chat;
   try {
     await bridge.apiPost(`sessions/${chat.hash}/chat`, { text, session_id: chat.sid });
-    await pollOnce();   // 立即拉一次（用户行+回复随 pipeline 落库后即显示）
+    if (chat === current) await pollOnce();   // 立即拉一次（用户行+回复随 pipeline 落库后即显示）
   } catch (err) { log("sendChat ERR", err); toast("发送失败: " + (err?.message || err)); }
 }
 
-// 返回 true 表示新气泡已追加，false 表示跳过(去重或空内容)。
+// 全量重绘保留相同内容的不同消息，仅跳过空内容。
 function appendBubble(m) {
   const content = m.content || "";
   // 跳过空内容气泡：conversation_manager 历史里工具调用帧等 assistant 项
   // content 可能为空，渲染成空 bot 气泡是噪音。
   if (!content.trim()) return false;
-  const sig = `${m.role}:${content}`;
-  if (chat.rendered.has(sig)) return false;
-  chat.rendered.add(sig);
   const box = document.getElementById("chat-messages");
   const ts = m.timestamp ? new Date(m.timestamp * 1000).toLocaleTimeString("zh-CN") : "";
   const role = m.role, typ = m.type;

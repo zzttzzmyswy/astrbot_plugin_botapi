@@ -38,11 +38,22 @@ def reset_plugin_conf():
     _conf = None
 
 
-def save():
+def use_config(config):
+    """Share the StarManager instance and its save revision with the WebUI."""
+    global _conf
+    _conf = config
+
+
+def save(**changes):
+    conf = load_plugin_conf()
+    previous = dict(conf)
+    conf.update(changes)
     try:
-        load_plugin_conf().save_config()
+        conf.save_config()
     except Exception:
-        pass
+        conf.clear()
+        conf.update(previous)
+        raise
 
 
 def get_host():
@@ -57,7 +68,7 @@ def get_port():
 
 
 def get_tokens():
-    return list(load_plugin_conf().get("tokens") or [])
+    return [t for t in load_plugin_conf().get("tokens") or [] if isinstance(t, str) and t.strip()]
 
 
 def set_tokens(tokens):
